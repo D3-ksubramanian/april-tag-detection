@@ -218,6 +218,9 @@ class AprilTagTFPublisher(Node):
         # Eye-in-hand: T_base_tag = T_base_tool0 * T_cam2gripper * T_cam_tag
         T_base_tag = T_base_tool0 @ self.T_cam2gripper @ T_cam_tag
 
+        # Offset: tag sits on a 5mm plate, subtract to get table surface Z
+        T_base_tag[2, 3] -= 0.005
+
         position = T_base_tag[:3, 3]
         rotation_matrix = T_base_tag[:3, :3]
         rot = Rotation.from_matrix(rotation_matrix)
