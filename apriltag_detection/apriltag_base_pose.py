@@ -250,6 +250,17 @@ class AprilTagTFPublisher(Node):
 
 
 def main():
+    import sys
+    
+    rclpy.init(args=sys.argv)
+    
+    # Strip ROS args before parsing with argparse
+    try:
+        from rclpy.utilities import remove_ros_args
+        clean_args = remove_ros_args(sys.argv)[1:]  # skip script name
+    except ImportError:
+        clean_args = sys.argv[1:]
+    
     parser = argparse.ArgumentParser(description='AprilTag Detection with TF Broadcasting')
     parser.add_argument('--cal_file', type=str, required=True,
                         help='Path to camera calibration YAML file')
@@ -260,10 +271,11 @@ def main():
     parser.add_argument('--device', type=str, default='/dev/video0',
                         help='Camera device (default: /dev/video0)')
 
-    args = parser.parse_args()
-
-    rclpy.init()
-    node = AprilTagTFPublisher(args.cal_file, args.hand_eye, args.tag_size, args.device)
+    args = parser.parse_args(clean_args)
+    cal_file = os.path.expanduser(args.cal_file)
+    hand_eye = os.path.expanduser(args.hand_eye)
+    device = os.path.expanduser(args.device)
+    node = AprilTagTFPublisher(cal_file, hand_eye, args.tag_size, device)
 
     try:
         rclpy.spin(node)
