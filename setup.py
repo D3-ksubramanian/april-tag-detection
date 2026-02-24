@@ -23,6 +23,7 @@ setup(
     entry_points={
         'console_scripts': [
             'apriltag_tf_publisher = apriltag_detection.apriltag_base_pose:main',
+            'tag_gui = apriltag_detection.tag_gui:main',
         ],
     },
 )
