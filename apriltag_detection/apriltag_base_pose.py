@@ -237,7 +237,12 @@ class AprilTagTFPublisher(Node):
         self.frame_count += 1
 
         # ── cornerSubPix refinement on undistorted corners ──────────────────
+        h, w = gray.shape[:2]
+        margin = 6  # cornerSubPix window half-size + 1
         corners_f32 = det.corners.astype(np.float32).reshape(-1, 1, 2)
+        # Clamp to safe region so cornerSubPix doesn't access outside image
+        corners_f32[:, :, 0] = np.clip(corners_f32[:, :, 0], margin, w - 1 - margin)
+        corners_f32[:, :, 1] = np.clip(corners_f32[:, :, 1], margin, h - 1 - margin)
         criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 40, 0.001)
         refined_corners = cv2.cornerSubPix(gray, corners_f32, (5, 5), (-1, -1), criteria)
         refined_corners_2d = refined_corners.reshape(-1, 2).astype(np.float64)
