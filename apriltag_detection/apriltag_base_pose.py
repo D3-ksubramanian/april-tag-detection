@@ -187,21 +187,21 @@ class AprilTagTFPublisher(Node):
         return R_cam, t_cam
 
     def process_frame(self):
-        """Capture, detect in raw image, estimate pose with full distortion model, transform, publish"""
+        """Capture, undistort, detect, estimate pose, transform, publish"""
         ret, frame = self.cap.read()
         if not ret:
             return
 
-        # Convert to grayscale
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        # Undistort frame FIRST — all detection on undistorted image
+        frame_undist = cv2.remap(frame, self.map1, self.map2, cv2.INTER_LINEAR)
+        gray = cv2.cvtColor(frame_undist, cv2.COLOR_BGR2GRAY)
 
-        # Detect tags in RAW image (no undistortion) - detection is robust to moderate distortion
-        # Use scaled_camera_matrix for dt_apriltags detection (just for tag finding, not pose)
+        # Detect tags on undistorted image with new_camera_matrix
         camera_params = [
-            self.scaled_camera_matrix[0, 0],  # fx
-            self.scaled_camera_matrix[1, 1],  # fy
-            self.scaled_camera_matrix[0, 2],  # cx
-            self.scaled_camera_matrix[1, 2]   # cy
+            self.new_camera_matrix[0, 0],  # fx
+            self.new_camera_matrix[1, 1],  # fy
+            self.new_camera_matrix[0, 2],  # cx
+            self.new_camera_matrix[1, 2]   # cy
         ]
 
         detections = self.detector.detect(
@@ -211,29 +211,19 @@ class AprilTagTFPublisher(Node):
             tag_size=self.tag_size
         )
 
-        # Undistort color frame for display only
-        color_undist = cv2.remap(frame, self.map1, self.map2, cv2.INTER_LINEAR)
+        # Draw detections (corners already in undistorted space)
+        color_undist = frame_undist.copy()
 
-        # Draw detections on undistorted display
         for det in detections:
-            # Map raw corners to undistorted image for drawing
-            raw_corners = det.corners.reshape(-1, 1, 2).astype(np.float64)
-            undist_corners = cv2.undistortPoints(
-                raw_corners, self.scaled_camera_matrix, self.dist_coeffs,
-                P=self.new_camera_matrix
-            ).reshape(-1, 2).astype(int)
+            corners_int = det.corners.astype(int)
             for i in range(4):
-                pt1 = tuple(undist_corners[i])
-                pt2 = tuple(undist_corners[(i + 1) % 4])
+                pt1 = tuple(corners_int[i])
+                pt2 = tuple(corners_int[(i + 1) % 4])
                 cv2.line(color_undist, pt1, pt2, (0, 255, 0), 2)
-            raw_center = det.center.reshape(1, 1, 2).astype(np.float64)
-            undist_center = cv2.undistortPoints(
-                raw_center, self.scaled_camera_matrix, self.dist_coeffs,
-                P=self.new_camera_matrix
-            ).reshape(2).astype(int)
-            cv2.circle(color_undist, tuple(undist_center), 5, (0, 0, 255), -1)
+            center_int = det.center.astype(int)
+            cv2.circle(color_undist, tuple(center_int), 5, (0, 0, 255), -1)
             cv2.putText(color_undist, f'ID:{det.tag_id}',
-                        (undist_center[0] - 20, undist_center[1] - 20),
+                        (center_int[0] - 20, center_int[1] - 20),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 0, 0), 2)
 
         if not detections:
@@ -246,26 +236,17 @@ class AprilTagTFPublisher(Node):
 
         self.frame_count += 1
 
-        # ── cornerSubPix refinement on raw corners ──────────────────────────
-        raw_corners = det.corners.astype(np.float32).reshape(-1, 1, 2)
+        # ── cornerSubPix refinement on undistorted corners ──────────────────
+        corners_f32 = det.corners.astype(np.float32).reshape(-1, 1, 2)
         criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 40, 0.001)
-        refined_corners = cv2.cornerSubPix(gray, raw_corners, (5, 5), (-1, -1), criteria)
+        refined_corners = cv2.cornerSubPix(gray, corners_f32, (5, 5), (-1, -1), criteria)
         refined_corners_2d = refined_corners.reshape(-1, 2).astype(np.float64)
 
-        # ── Method A: dt_apriltags library pose (uses unrefined corners internally) ──
+        # ── Library pose (diagnostic only) ──
         t_lib = det.pose_t.flatten()
         R_lib = det.pose_R
 
-        # Ray-cast XY with library Z for position
-        center_px = det.center.reshape(1, 1, 2).astype(np.float64)
-        ray_norm = cv2.undistortPoints(
-            center_px, self.scaled_camera_matrix, self.dist_coeffs
-        )
-        ray_cam = np.array([ray_norm[0, 0, 0], ray_norm[0, 0, 1], 1.0])
-        Z_lib = t_lib[2]
-        t_raycast = ray_cam * Z_lib
-
-        # ── Method B: cv2.solvePnP with cornerSubPix-refined corners ──────────
+        # ── cv2.solvePnP on undistorted corners (matches hand-eye calibration) ──
         half = self.tag_size / 2.0
         obj_pts = np.array([
             [-half, -half, 0.0],
@@ -274,60 +255,52 @@ class AprilTagTFPublisher(Node):
             [-half,  half, 0.0],
         ], dtype=np.float64)
 
-        # SQPNP: globally optimal, no two-solution ambiguity unlike IPPE_SQUARE
+        # IPPE + RefineLM on undistorted image — consistent with hand-eye cal
         pnp_ok, rvec_pnp, tvec_pnp = cv2.solvePnP(
             obj_pts, refined_corners_2d,
-            self.scaled_camera_matrix, self.dist_coeffs,
-            flags=cv2.SOLVEPNP_SQPNP
+            self.new_camera_matrix, np.zeros(5),
+            flags=cv2.SOLVEPNP_IPPE
         )
         if pnp_ok:
-            # RefineLM returns (rvec, tvec) — not (ok, rvec, tvec)
             rvec_pnp, tvec_pnp = cv2.solvePnPRefineLM(
                 obj_pts, refined_corners_2d,
-                self.scaled_camera_matrix, self.dist_coeffs,
+                self.new_camera_matrix, np.zeros(5),
                 rvec_pnp, tvec_pnp
             )
-        t_pnp = None
-        R_pnp = None
-        t_pnp_raycast = None
-        if pnp_ok:
             R_pnp, _ = cv2.Rodrigues(rvec_pnp)
             t_pnp = tvec_pnp.flatten()
-            # Ray-cast XY for pnp too (use refined center from mean of refined corners)
-            refined_center = refined_corners_2d.mean(axis=0).reshape(1, 1, 2)
-            ray_norm_pnp = cv2.undistortPoints(
-                refined_center, self.scaled_camera_matrix, self.dist_coeffs
-            )
-            ray_cam_pnp = np.array([ray_norm_pnp[0, 0, 0], ray_norm_pnp[0, 0, 1], 1.0])
-            t_pnp_raycast = ray_cam_pnp * t_pnp[2]
 
-        # ── Use library pose as primary (most stable for near-top-down) ──────
-        R_cam = R_lib
-        t_raycast_use = t_raycast  # ray-cast XY + library Z
+        # ── Primary pose: cv2 PnP (hand-eye calibrated with same method) ──
+        if pnp_ok:
+            R_cam = R_pnp
+            t_cam = t_pnp
+        else:
+            R_cam = R_lib
+            t_cam = t_lib
 
         if self.frame_count % 30 == 1:
             lib_euler = Rotation.from_matrix(R_lib).as_euler('xyz', degrees=True)
+            cam_euler = Rotation.from_matrix(R_cam).as_euler('xyz', degrees=True)
             self.get_logger().info(
                 f'[LIB ] R=[{lib_euler[0]:.1f},{lib_euler[1]:.1f},{lib_euler[2]:.1f}]° '
                 f't=[{t_lib[0]*1000:.1f},{t_lib[1]*1000:.1f},{t_lib[2]*1000:.1f}]mm (cam)'
             )
             if pnp_ok:
-                pnp_euler = Rotation.from_matrix(R_pnp).as_euler('xyz', degrees=True)
                 self.get_logger().info(
-                    f'[PNP ] R=[{pnp_euler[0]:.1f},{pnp_euler[1]:.1f},{pnp_euler[2]:.1f}]° '
-                    f't=[{t_pnp[0]*1000:.1f},{t_pnp[1]*1000:.1f},{t_pnp[2]*1000:.1f}]mm (cam)'
+                    f'[PNP ] R=[{cam_euler[0]:.1f},{cam_euler[1]:.1f},{cam_euler[2]:.1f}]° '
+                    f't=[{t_cam[0]*1000:.1f},{t_cam[1]*1000:.1f},{t_cam[2]*1000:.1f}]mm (cam)'
                 )
-                dr = np.abs(lib_euler - pnp_euler)
-                dt_mm = np.abs(t_lib - t_pnp) * 1000
+                dr = np.abs(lib_euler - cam_euler)
+                dt_mm = np.abs(t_lib - t_cam) * 1000
                 self.get_logger().info(
                     f'[DIFF] dR=[{dr[0]:.1f},{dr[1]:.1f},{dr[2]:.1f}]° '
                     f'dt=[{dt_mm[0]:.1f},{dt_mm[1]:.1f},{dt_mm[2]:.1f}]mm'
                 )
 
-        # T_cam_tag: primary rotation + ray-cast XY + library Z
+        # T_cam_tag: cv2 PnP pose (no ray-cast needed on undistorted image)
         T_cam_tag = np.eye(4)
         T_cam_tag[:3, :3] = R_cam
-        T_cam_tag[:3, 3] = t_raycast_use
+        T_cam_tag[:3, 3] = t_cam
 
         # Get current robot pose: base_link -> tool0
         try:
@@ -353,32 +326,13 @@ class AprilTagTFPublisher(Node):
 
         # Tag is now at 0mm height (flush with surface) - no offset needed
 
-        # Depth info: camera position from FK (independent of solvePnP)
-        T_base_cam = T_base_tool0 @ self.T_cam2gripper
-        cam_pos_base = T_base_cam[:3, 3]
-        # Camera optical axis in base_link (Z column of camera rotation)
-        cam_z_axis = T_base_cam[:3, 2]
         if self.frame_count % 30 == 1:
+            T_base_cam = T_base_tool0 @ self.T_cam2gripper
+            cam_pos_base = T_base_cam[:3, 3]
             self.get_logger().info(
                 f'Camera pos (FK): [{cam_pos_base[0]:.4f}, {cam_pos_base[1]:.4f}, {cam_pos_base[2]:.4f}], '
-                f'cam Z height={cam_pos_base[2]:.4f}m, lib Z={t_lib[2]:.4f}m, '
-                f'lib dist={np.linalg.norm(t_lib):.4f}m'
+                f'cam Z={cam_pos_base[2]:.4f}m, pnp dist={np.linalg.norm(t_cam):.4f}m'
             )
-            # Base-frame comparison: LIB vs PNP
-            pos_lib = (T_base_tool0 @ self.T_cam2gripper @ np.append(t_raycast, 1.0))[:3]
-            self.get_logger().info(
-                f'[BASE-LIB] XYZ=[{pos_lib[0]*1000:.1f},{pos_lib[1]*1000:.1f},{pos_lib[2]*1000:.1f}]mm'
-            )
-            if pnp_ok and t_pnp_raycast is not None:
-                T_cam_tag_pnp = np.eye(4)
-                T_cam_tag_pnp[:3, :3] = R_pnp
-                T_cam_tag_pnp[:3, 3] = t_pnp_raycast
-                pos_pnp = (T_base_tool0 @ self.T_cam2gripper @ T_cam_tag_pnp)[:3, 3]
-                dp = (pos_pnp - pos_lib) * 1000
-                self.get_logger().info(
-                    f'[BASE-PNP] XYZ=[{pos_pnp[0]*1000:.1f},{pos_pnp[1]*1000:.1f},{pos_pnp[2]*1000:.1f}]mm '
-                    f'delta=[{dp[0]:.1f},{dp[1]:.1f},{dp[2]:.1f}]mm'
-                )
 
         position = T_base_tag[:3, 3]
         rotation_matrix = T_base_tag[:3, :3]
